@@ -1,15 +1,16 @@
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 # Pydantic models
-class RawPost(BaseModel):
+class PostData(BaseModel):
     """Accepts any JSON structure and preserves original format"""
-    provider: str
-    data: Dict[str, Any]  # Original JSON structure preserved
+    info: Dict[str, Any]
+    data: Dict[str, Any]
 
 class SearchResponse(BaseModel):
     total: int
     posts: List[Dict[str, Any]]
     took: int
+    returned: int
     profiles: Optional[List[str]] = None
 
 class AnalyticsResponse(BaseModel):

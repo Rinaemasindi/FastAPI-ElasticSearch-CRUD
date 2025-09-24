@@ -8,129 +8,36 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 class ElasticsearchManager:
-    def __init__(self, host="localhost", port=9200):
-        self.client = Elasticsearch([f"http://{host}:{port}"])
+    def __init__(self, host="127.0.0.1", port=9200):
+        self.client = Elasticsearch(
+            [f"http://{host}:{port}"],
+            verify_certs=False,
+            ssl_show_warn=False
+        )
         self.index_name = "social_media_posts"
         
-    def extract_searchable_fields(self, data: Dict[str, Any], provider: str) -> Dict[str, Any]:
+    def extract_searchable_fields(self, data: Dict[str, Any], info: dict) -> Dict[str, Any]:
         """Extract key fields for search without changing original structure"""
         searchable = {
-            "provider": provider,
-            "original_data": data,  # Store complete original JSON
-            "searchable_text": "",
-            "username": "",
-            "post_id": "",
-            "created_at": datetime.now().isoformat()
+            "provider": info.get('provider'),
+            "original_data": data,
+            "searchable_text": info.get('searchable_text'),
+            "username": info.get('username'),
+            "post_id": info.get('post_id'),
+            "created_at": info.get('created_at')
         }
-        
-        if provider.lower() == "twitter":
-            searchable.update(self._extract_twitter_fields(data))
-        elif provider.lower() == "instagram":
-            searchable.update(self._extract_instagram_fields(data))
-        elif provider.lower() == "reddit":
-            searchable.update(self._extract_reddit_fields(data))
-        else:
-            searchable.update(self._extract_generic_fields(data))
-            
         return searchable
     
-    def _extract_twitter_fields(self, data: Dict[str, Any]) -> Dict[str, str]:
-        """Extract searchable fields from Twitter data without modifying structure"""
-        # Handle Twitter API v2
-        if "data" in data and isinstance(data["data"], dict):
-            tweet = data["data"]
-            author = data.get("includes", {}).get("users", [{}])[0]
-            username = author.get("username", "")
-            text = tweet.get("text", "")
-            post_id = tweet.get("id", "")
-            created_at = tweet.get("created_at", "")
-        # Handle Twitter API v1.1
-        else:
-            username = data.get("user", {}).get("screen_name", data.get("screen_name", ""))
-            text = data.get("full_text", data.get("text", ""))
-            post_id = data.get("id_str", str(data.get("id", "")))
-            created_at = data.get("created_at", "")
-        
-        # Combine all searchable text
-        searchable_text = f"{text} {username}".strip()
-        
-        return {
-            "searchable_text": searchable_text,
-            "username": username,
-            "post_id": post_id,
-            "created_at": created_at or datetime.now().isoformat()
-        }
-    
-    def _extract_instagram_fields(self, data: Dict[str, Any]) -> Dict[str, str]:
-        """Extract searchable fields from Instagram data"""
-        username = data.get("username", data.get("user", {}).get("username", ""))
-        caption = data.get("caption", data.get("text", ""))
-        post_id = data.get("id", "")
-        created_at = data.get("timestamp", data.get("created_time", ""))
-        
-        searchable_text = f"{caption} {username}".strip()
-        
-        return {
-            "searchable_text": searchable_text,
-            "username": username,
-            "post_id": post_id,
-            "created_at": created_at or datetime.now().isoformat()
-        }
-    
-    def _extract_reddit_fields(self, data: Dict[str, Any]) -> Dict[str, str]:
-        """Extract searchable fields from Reddit data"""
-        if "data" in data:
-            post_data = data["data"]
-        else:
-            post_data = data
-            
-        username = post_data.get("author", "")
-        title = post_data.get("title", "")
-        selftext = post_data.get("selftext", "")
-        post_id = post_data.get("id", "")
-        created_utc = post_data.get("created_utc", "")
-        
-        # Combine title and content for search
-        searchable_text = f"{title} {selftext} {username}".strip()
-        
-        # Convert timestamp if needed
-        if created_utc and isinstance(created_utc, (int, float)):
-            created_at = datetime.fromtimestamp(created_utc).isoformat()
-        else:
-            created_at = datetime.now().isoformat()
-        
-        return {
-            "searchable_text": searchable_text,
-            "username": username,
-            "post_id": post_id,
-            "created_at": created_at
-        }
-    
-    def _extract_generic_fields(self, data: Dict[str, Any]) -> Dict[str, str]:
-        """Extract searchable fields from unknown format"""
-        # Try common field variations
-        username = (data.get("username") or data.get("user", {}).get("name") or 
-                   data.get("author") or data.get("screen_name") or "")
-        
-        content = (data.get("content") or data.get("text") or data.get("message") or 
-                  data.get("body") or data.get("caption") or data.get("title") or "")
-        
-        post_id = str(data.get("id") or data.get("post_id") or data.get("id_str") or "")
-        
-        searchable_text = f"{content} {username}".strip()
-        
-        return {
-            "searchable_text": searchable_text,
-            "username": username,
-            "post_id": post_id,
-            "created_at": datetime.now().isoformat()
-        }
-        
     async def initialize(self):
         """Initialize Elasticsearch index with proper mappings for original structures"""
-        if not self.client.indices.exists(index=self.index_name):
-            mapping = {
-                "mappings": {
+        try:
+            # Test connection by getting cluster info
+            cluster_info = self.client.info()
+            logger.info(f"Connected to Elasticsearch cluster: {cluster_info['cluster_name']}")
+                
+            if not self.client.indices.exists(index=self.index_name):
+                mapping = {
+                    "mappings": {
                     "properties": {
                         "provider": {"type": "keyword"},
                         "original_data": {"type": "object", "enabled": False},  # Store as-is, no indexing
@@ -143,26 +50,47 @@ class ElasticsearchManager:
                         "post_id": {"type": "keyword"},
                         "created_at": {"type": "date"}
                     }
-                },
-                "settings": {
-                    "number_of_shards": 1,
-                    "number_of_replicas": 0
+                    },
+                    "settings": {
+                        "number_of_shards": 1,
+                        "number_of_replicas": 0
+                    }
                 }
-            }
-            self.client.indices.create(index=self.index_name, body=mapping)
-            logger.info(f"Created index: {self.index_name}")
-        else:
-            logger.info(f"Index {self.index_name} already exists")
+                
+                self.client.indices.create(index=self.index_name, body=mapping)
+                logger.info(f"Created index: {self.index_name}")
+            else:
+                logger.info(f"Index {self.index_name} already exists")
+        except Exception as e:
+            logger.error(f"Failed to initialize Elasticsearch: {e}")
+            raise ConnectionError(f"Elasticsearch connection failed: {e}")
 
-    def insert_raw_post(self, provider: str, data: Dict[str, Any]) -> bool:
-        """Insert a post preserving original JSON structure"""
+    def insert_raw_post(self, info: dict, data: Dict[str, Any]) -> bool:
+        """
+        Insert a social media post into Elasticsearch while preserving the original JSON structure.
+        Args:
+            info (dict): Metadata about the post containing:
+                - provider (str): The social media platform ('twitter', 'instagram', 'reddit', etc.)
+                - searchable_text (str): Combined text content for full-text search
+                - username (str): The author's username/handle
+                - post_id (str): Unique identifier for the post on the platform
+                - created_at (str): ISO format timestamp of when the post was created
+                
+            data (Dict[str, Any]): The complete, unmodified JSON data structure from the
+                social media platform's API response. This preserves all original fields,
+                nested objects, and platform-specific metadata.
+        
+        Returns:
+            bool: True if the post was successfully inserted or updated in Elasticsearch,
+                  False if an error occurred during insertion.
+        """
         try:
             # Extract minimal searchable fields but keep original structure
-            searchable_doc = self.extract_searchable_fields(data, provider)
+            searchable_doc = self.extract_searchable_fields(data, info)
             
             response = self.client.index(
                 index=self.index_name,
-                id=f"{provider}_{searchable_doc['post_id']}_{hash(str(data))}",
+                id=f"{info.get('provider')}_{searchable_doc['post_id']}_{hash(str(data))}",
                 body=searchable_doc
             )
             return response['result'] in ['created', 'updated']
@@ -170,11 +98,32 @@ class ElasticsearchManager:
             logger.error(f"Error inserting raw post: {e}")
             return False
 
-    def search_posts(self, keyword: str, is_profile_search: bool = False, 
-                    provider: Optional[str] = None, limit: int = 100) -> Dict[str, Any]:
+    def search_posts(self, keyword: Optional[str] = None, is_profile_search: bool = False, 
+                    provider: Optional[str] = None, post_id: Optional[str] = None,
+                    limit: Optional[int] = None, start_date: Optional[str] = None, 
+                    end_date: Optional[str] = None) -> Dict[str, Any]:
         """Search posts by keyword, returning original JSON structures"""
         try:
-            if is_profile_search:
+            # Build base query
+            if post_id:
+                # Search by specific post ID (highest priority)
+                query = {
+                    "bool": {
+                        "must": [
+                            {"term": {"post_id": post_id}}
+                        ],
+                        "filter": []
+                    }
+                }
+            elif keyword is None or keyword == "*" or keyword.strip() == "":
+                # No keyword - match all documents
+                query = {
+                    "bool": {
+                        "must": [{"match_all": {}}],
+                        "filter": []
+                    }
+                }
+            elif is_profile_search:
                 # Search only in usernames
                 query = {
                     "bool": {
@@ -187,7 +136,8 @@ class ElasticsearchManager:
                                     }
                                 }
                             }
-                        ]
+                        ],
+                        "filter": []
                     }
                 }
             else:
@@ -202,35 +152,100 @@ class ElasticsearchManager:
                                     "fuzziness": "AUTO"
                                 }
                             }
-                        ]
+                        ],
+                        "filter": []
                     }
                 }
 
             # Add provider filter if specified
             if provider:
-                query["bool"]["filter"] = [{"term": {"provider": provider}}]
+                query["bool"]["filter"].append({"term": {"provider": provider}})
+
+            # Add date range filter if specified
+            if start_date or end_date:
+                date_range = {}
+                if start_date:
+                    date_range["gte"] = start_date
+                if end_date:
+                    date_range["lte"] = end_date + "T23:59:59"  # Include the entire end date
+                
+                query["bool"]["filter"].append({
+                    "range": {
+                        "created_at": date_range
+                    }
+                })
 
             search_body = {
                 "query": query,
-                "size": limit,
                 "sort": [{"created_at": {"order": "desc"}}]
             }
 
-            response = self.client.search(index=self.index_name, body=search_body)
-            
+            # Add size limit only if specified
+            if limit is not None:
+                search_body["size"] = limit
+            else:
+                # For unlimited results, use scroll API for large datasets
+                search_body["size"] = 10000  # Max size per scroll
+
             posts = []
             profiles = set()
-            
-            for hit in response['hits']['hits']:
-                # Return the original_data (preserving original structure)
-                original_post = hit['_source']['original_data']
-                posts.append(original_post)
-                profiles.add(hit['_source']['username'])
+            total_took = 0
+
+            if limit is not None:
+                # Limited search - single request
+                response = self.client.search(index=self.index_name, body=search_body)
+                
+                for hit in response['hits']['hits']:
+                    original_post = hit['_source']['original_data']
+                    posts.append(original_post)
+                    profiles.add(hit['_source']['username'])
+                
+                total_count = response['hits']['total']['value']
+                total_took = response['took']
+            else:
+                # Unlimited search - use scroll API for large datasets
+                response = self.client.search(
+                    index=self.index_name, 
+                    body=search_body,
+                    scroll='2m'  # Keep scroll context for 2 minutes
+                )
+                
+                scroll_id = response['_scroll_id']
+                total_count = response['hits']['total']['value']
+                total_took = response['took']
+                
+                # Process first batch
+                for hit in response['hits']['hits']:
+                    original_post = hit['_source']['original_data']
+                    posts.append(original_post)
+                    profiles.add(hit['_source']['username'])
+                
+                # Continue scrolling if there are more results
+                while len(response['hits']['hits']) > 0:
+                    try:
+                        response = self.client.scroll(scroll_id=scroll_id, scroll='2m')
+                        if not response['hits']['hits']:
+                            break
+                            
+                        for hit in response['hits']['hits']:
+                            original_post = hit['_source']['original_data']
+                            posts.append(original_post)
+                            profiles.add(hit['_source']['username'])
+                    except Exception as e:
+                        logger.warning(f"Scroll error: {e}")
+                        break
+                
+                # Clear scroll context
+                try:
+                    self.client.clear_scroll(scroll_id=scroll_id)
+                except:
+                    pass
 
             result = {
-                "total": response['hits']['total']['value'],
+                "total": total_count,
                 "posts": posts,  # Original JSON structures preserved
-                "took": response['took']
+                "took": total_took,
+                "returned": len(posts)  # Actual number of posts returned
             }
 
             if is_profile_search:
@@ -242,14 +257,41 @@ class ElasticsearchManager:
             logger.error(f"Error searching posts: {e}")
             return {"total": 0, "posts": [], "took": 0}
 
+    def get_posts_by_provider(self, provider: str, limit: int = 100) -> Dict[str, Any]:
+        """Get all posts by a specific provider"""
+        try:
+            search_body = {
+                "query": {
+                    "term": {"provider": provider}
+                },
+                "size": limit,
+                "sort": [{"created_at": {"order": "desc"}}]
+            }
+
+            response = self.client.search(index=self.index_name, body=search_body)
+            
+            posts = []
+            for hit in response['hits']['hits']:
+                # Return the original_data (preserving original structure)
+                original_post = hit['_source']['original_data']
+                posts.append(original_post)
+
+            return {
+                "total": response['hits']['total']['value'],
+                "posts": posts,
+                "took": response['took']
+            }
+
+        except Exception as e:
+            logger.error(f"Error getting posts by provider: {e}")
+            return {"total": 0, "posts": [], "took": 0}
+
     def get_analytics(self) -> Dict[str, Any]:
         """Get comprehensive analytics about stored posts using original data"""
         try:
-            # Total posts count
             total_response = self.client.count(index=self.index_name)
             total_posts = total_response['count']
 
-            # Posts by provider
             provider_agg = self.client.search(
                 index=self.index_name,
                 body={
@@ -262,7 +304,6 @@ class ElasticsearchManager:
                 }
             )
 
-            # Top users by post count
             users_agg = self.client.search(
                 index=self.index_name,
                 body={
@@ -275,7 +316,6 @@ class ElasticsearchManager:
                 }
             )
 
-            # Posts by date
             date_agg = self.client.search(
                 index=self.index_name,
                 body={
@@ -291,7 +331,6 @@ class ElasticsearchManager:
                 }
             )
 
-            # Format results
             posts_by_provider = {}
             for bucket in provider_agg['aggregations']['providers']['buckets']:
                 posts_by_provider[bucket['key']] = bucket['doc_count']
@@ -302,7 +341,7 @@ class ElasticsearchManager:
 
             posts_by_date = {}
             for bucket in date_agg['aggregations']['posts_by_date']['buckets']:
-                date_key = bucket['key_as_string'][:10]  # Extract date part
+                date_key = bucket['key_as_string'][:10] 
                 posts_by_date[date_key] = bucket['doc_count']
 
             return {

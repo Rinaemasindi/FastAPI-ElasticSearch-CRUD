@@ -6,19 +6,27 @@ from datetime import datetime
 import json
 import logging
 from contextlib import asynccontextmanager
-from models import RawPost, SearchResponse, AnalyticsResponse
+from models import PostData, SearchResponse, AnalyticsResponse
 from esm import ElasticsearchManager
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Initialize Elasticsearch manager
-es_manager = ElasticsearchManager()
+es_manager = ElasticsearchManager("127.0.0.1",9200)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
-    await es_manager.initialize()
+    try:
+        print("Initializing Elasticsearch")
+        test = await es_manager.initialize()
+        print("Elasticsearch initialized successfully"+ str(test))
+        logger.info("Elasticsearch initialized successfully")
+    except Exception as e:
+        logger.error(f"Failed to initialize Elasticsearch: {e}")
+        logger.error("Please ensure Elasticsearch is running at http://127.0.0.1:9200")
+        raise
     yield
     # Shutdown (if needed)
 
@@ -36,54 +44,32 @@ async def root():
     return {"message": "Social Media Posts API is running", "status": "healthy"}
 
 @app.post("/posts/", response_model=Dict[str, str])
-async def insert_post(raw_post: RawPost):
+async def insert_post(post_data: PostData):
     """Insert a post preserving original JSON structure"""
-    success = es_manager.insert_raw_post(raw_post.provider, raw_post.data)
+    success = es_manager.insert_raw_post(post_data.info, post_data.data)
     if success:
         return {"message": "Post inserted successfully with original structure preserved"}
     else:
         raise HTTPException(status_code=500, detail="Failed to insert post")
 
-@app.post("/posts/bulk/", response_model=Dict[str, Any])
-async def insert_posts_bulk(posts: List[RawPost]):
-    """Insert multiple posts preserving their original JSON structures"""
-    successful = 0
-    failed = 0
-    errors = []
-    
-    for i, raw_post in enumerate(posts):
-        try:
-            if es_manager.insert_raw_post(raw_post.provider, raw_post.data):
-                successful += 1
-            else:
-                failed += 1
-                errors.append(f"Post {i}: Failed to insert into Elasticsearch")
-        except Exception as e:
-            failed += 1
-            errors.append(f"Post {i}: {str(e)}")
-    
-    return {
-        "message": "Bulk insert completed - original structures preserved",
-        "successful": successful,
-        "failed": failed,
-        "total": len(posts),
-        "errors": errors[:10]  # Limit error messages
-    }
-
 @app.get("/posts/search/", response_model=SearchResponse)
 async def search_posts(
-    keyword: str = Query(..., description="Search keyword"),
+    keyword: Optional[str] = Query(None, description="Search keyword (optional)"),
     is_profile_search: bool = Query(False, description="Search only in profiles/usernames"),
     provider: Optional[str] = Query(None, description="Filter by provider (twitter, instagram, reddit)"),
-    limit: int = Query(100, ge=1, le=1000, description="Maximum number of results")
+    post_id: Optional[str] = Query(None, description="Search by specific post ID"),
+    limit: Optional[int] = Query(None, ge=1, description="Maximum number of results (no limit if not specified)"),
+    start_date: Optional[str] = Query(None, description="Start date filter (YYYY-MM-DD format)"),
+    end_date: Optional[str] = Query(None, description="End date filter (YYYY-MM-DD format)")
 ):
     """Search posts by keyword with optional filters"""
-    result = es_manager.search_posts(keyword, is_profile_search, provider, limit)
+    result = es_manager.search_posts(keyword, is_profile_search, provider, post_id, limit, start_date, end_date)
     
     return SearchResponse(
         total=result["total"],
         posts=result["posts"],
         took=result["took"],
+        returned=result["returned"],
         profiles=result.get("profiles")
     )
 
@@ -100,17 +86,53 @@ async def get_analytics():
         note=analytics["note"]
     )
 
+@app.get("/posts/all/", response_model=SearchResponse)
+async def get_all_posts(
+    limit: Optional[int] = Query(None, ge=1, description="Maximum number of results (no limit if not specified)"),
+    provider: Optional[str] = Query(None, description="Filter by provider (twitter, instagram, reddit)"),
+    start_date: Optional[str] = Query(None, description="Start date filter (YYYY-MM-DD format)"),
+    end_date: Optional[str] = Query(None, description="End date filter (YYYY-MM-DD format)")
+):
+    """Get all posts with optional filters - returns original JSON structures"""
+    result = es_manager.search_posts("*", False, provider, None, limit, start_date, end_date)
+    return SearchResponse(
+        total=result["total"],
+        posts=result["posts"],
+        took=result["took"],
+        returned=result["returned"]
+    )
+
+@app.get("/posts/by-id/{post_id}")
+async def get_post_by_id(
+    post_id: str,
+    provider: Optional[str] = Query(None, description="Filter by provider for faster search")
+):
+    """Get a specific post by its ID"""
+    result = es_manager.search_posts(None, False, provider, post_id, 1, None, None)
+    
+    if result["total"] == 0:
+        raise HTTPException(status_code=404, detail=f"Post with ID {post_id} not found")
+    
+    return {
+        "post_id": post_id,
+        "total": result["total"],
+        "post": result["posts"][0] if result["posts"] else None
+    }
+
 @app.get("/posts/by-provider/{provider}")
 async def get_posts_by_provider(
     provider: str,
-    limit: int = Query(50, ge=1, le=500)
+    limit: Optional[int] = Query(None, ge=1, description="Maximum number of results (no limit if not specified)"),
+    start_date: Optional[str] = Query(None, description="Start date filter (YYYY-MM-DD format)"),
+    end_date: Optional[str] = Query(None, description="End date filter (YYYY-MM-DD format)")
 ):
     """Get posts by specific provider - returns original JSON structures"""
-    result = es_manager.search_posts("*", provider=provider, limit=limit)
+    result = es_manager.search_posts("*", False, provider, None, limit, start_date, end_date)
     return {
         "provider": provider,
         "total": result["total"],
-        "posts": result["posts"]  # Original structures preserved
+        "returned": result["returned"],
+        "posts": result["posts"]
     }
 
 @app.delete("/posts/{provider}/{post_id}")
@@ -153,6 +175,3 @@ async def delete_post(provider: str, post_id: str):
         logger.error(f"Error deleting post: {e}")
         raise HTTPException(status_code=500, detail="Failed to delete post")
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
